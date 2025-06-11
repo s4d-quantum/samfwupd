@@ -1,0 +1,203 @@
+import pexpect
+import os
+import sys
+import re
+from datetime import datetime
+import pymysql.cursors
+import time # Import time for delays
+
+# --- Configuration ---
+LOG_FILE = os.path.join(os.path.dirname(__file__), 'samloader_updater.log')
+SAMLOADER_PATH = '/home/s4dltd/venv/bin/samloader3' # Path to samloader3 executable
+FIRMWARE_DIR = '/home/s4dltd/firmwares' # Directory where firmware files are stored
+
+# Database Configuration
+DB_CONFIG = {
+    'host': 'localhost', # Assuming MariaDB is on the same server
+    'user': 'samfw',
+    'password': '715525',
+    'database': 'samfw_db',
+    'charset': 'utf8mb4',
+    'cursorclass': pymysql.cursors.DictCursor
+}
+
+# --- Logging Function ---
+def log(message):
+    timestamp = datetime.now().isoformat(timespec='seconds')
+    log_message = f"[{timestamp}] {message}"
+    print(f"[Python Script STDOUT]: {log_message}") # Print to stdout for Node.js to capture
+    with open(LOG_FILE, 'a') as f:
+        f.write(log_message + '\n')
+
+# --- Database Functions ---
+def get_db_connection():
+    try:
+        connection = pymysql.connect(**DB_CONFIG)
+        log("Successfully connected to the database.")
+        return connection
+    except pymysql.Error as e:
+        log(f"Database connection error: {e}")
+        return None
+
+def get_devices_from_db(connection):
+    devices = []
+    try:
+        with connection.cursor() as cursor:
+            sql = "SELECT id, model_no, region_code, imei_no, current_version FROM firmware_updates"
+            cursor.execute(sql)
+            result = cursor.fetchall()
+            for row in result:
+                devices.append({
+                    'id': row['id'],
+                    'model_no': row['model_no'],
+                    'region_code': row['region_code'],
+                    'imei_no': row['imei_no'],
+                    'current_version': row['current_version'] if row['current_version'] else ''
+                })
+        log(f"Loaded {len(devices)} devices from the database.")
+    except pymysql.Error as e:
+        log(f"Error fetching devices from DB: {e}")
+    return devices
+
+def update_device_in_db(connection, device_id, current_version, firmware_filename):
+    try:
+        with connection.cursor() as cursor:
+            sql = """
+            UPDATE firmware_updates
+            SET current_version = %s, firmware_filename = %s, last_updated = NOW()
+            WHERE id = %s
+            """
+            cursor.execute(sql, (current_version, firmware_filename, device_id))
+        connection.commit()
+        log(f"Database updated for device ID {device_id}.")
+    except pymysql.Error as e:
+        log(f"Error updating device ID {device_id} in DB: {e}")
+        connection.rollback() # Rollback on error
+
+# --- Main Script Logic ---
+def run_samloader_commands():
+    log("Starting session...")
+    child = None # Initialize child to None
+    try:
+        # Start samloader3 process
+        child = pexpect.spawn(SAMLOADER_PATH, timeout=60, encoding='utf-8', maxread=2000) # Increased maxread
+        child.expect_exact('(sl3)> ')
+        log("samloader3 prompt found.")
+
+        db_connection = get_db_connection()
+        if not db_connection:
+            log("Failed to establish database connection. Exiting.")
+            sys.exit(1)
+
+        devices_to_process = get_devices_from_db(db_connection)
+        if not devices_to_process:
+            log("No devices found in the database to process. Exiting.")
+            db_connection.close()
+            sys.exit(0)
+
+        # Ensure firmware directory exists
+        os.makedirs(FIRMWARE_DIR, exist_ok=True)
+        log(f"Firmware download directory: {FIRMWARE_DIR}")
+
+        for device in devices_to_process:
+            model = device['model_no']
+            region = device['region_code']
+            imei = device['imei_no']
+            stored_version = device['current_version']
+            device_id = device['id']
+
+            log(f"Checking latest firmware for {model}/{region}/{imei}...")
+            check_cmd = f"check -m {model} -r {region}"
+            child.sendline(check_cmd)
+            try:
+                check_response = child.expect_exact('(sl3)> ', timeout=60).before
+            except pexpect.TIMEOUT:
+                log(f"Timeout checking firmware for {model}/{region}. Retrying prompt...")
+                child.sendline('') # Try to get the prompt back
+                try:
+                    child.expect_exact('(sl3)> ', timeout=10)
+                except pexpect.TIMEOUT:
+                    log("CRITICAL: Could not recover samloader prompt after timeout during check. Exiting script.")
+                    break # Exit loop if prompt is lost
+                continue # Skip to next device
+
+            # Regex to find the version string
+            version_match = re.search(r'Latest version for .*?: (.*)', check_response)
+            if not version_match:
+                log(f"❌ Could not find latest version in check response for {model}/{region}.")
+                log(f"Response: {check_response}")
+                continue # Skip to next device
+
+            version_str = version_match.group(1).strip()
+            log(f"Latest version for {model}/{region}: {version_str}")
+
+            if version_str != stored_version and version_str: # Ensure we have a new version and it's not empty
+                log(f"🟡 New version detected for {model}/{region}, starting download...")
+                download_cmd = f"download -m {model} -r {region} -i {imei} -o {FIRMWARE_DIR} --decrypt \"{version_str}\""
+                child.sendline(download_cmd)
+                try:
+                    # Increased timeout for download and decryption, samloader3 needs time
+                    response = child.expect_exact('(sl3)> ', timeout=3600).before # 1 hour timeout for download
+                except pexpect.TIMEOUT:
+                    log(f"❌ Download command timed out for {model}. Output so far:\n{child.before}")
+                    child.sendline('') # Try to get the prompt back
+                    try:
+                        child.expect_exact('(sl3)> ', timeout=10)
+                    except pexpect.TIMEOUT:
+                        log("CRITICAL: Could not recover samloader prompt after timeout. Exiting script.")
+                        break
+                    continue
+
+                # --- Crucial Update Logic ---
+                # Check for various success messages from samloader3
+                if (("Download completed" in response) or ("Done." in response) or ("Successfully" in response) or
+                    ("Firmware already exists in destination folder." in response) or # <-- NEW
+                    ("Skipping download, file present." in response)): # <-- NEW (common alternatives)
+                    
+                    log(f"✅ Firmware status updated for {model}/{region} (downloaded or already present).")
+                    
+                    firmware_filename = f"{model}_{version_str.replace('/', '_')}.zip" # Derive filename
+                    
+                    # Clean up .enc4 file if it exists and was a successful download
+                    # Note: If samloader3 reports "already exists", this block won't have created a new .enc4
+                    enc4_file = os.path.join(FIRMWARE_DIR, f"{model}_{version_str.replace('/', '_')}.zip.enc4")
+                    if os.path.exists(enc4_file):
+                        try:
+                            os.remove(enc4_file)
+                            log(f"Cleaned up .enc4 file: {enc4_file}")
+                        except OSError as e:
+                            log(f"Error deleting .enc4 file {enc4_file}: {e}")
+                    
+                    # Update the database
+                    update_device_in_db(db_connection, device_id, version_str, firmware_filename)
+
+                else:
+                    log(f"❌ Download or Decryption may have failed for {model}/{region}. Output:\n{response}")
+                    # Do not update current_version if download/decryption failed
+            else:
+                log(f"✔️ {model}/{region} is already up to date or version string is empty.")
+
+        log("Finished processing all devices.")
+
+    except pexpect.ExceptionPexpect as e:
+        log(f"Pexpect error: {e}")
+    except Exception as e:
+        log(f"An unexpected error occurred: {e}")
+    finally:
+        if child:
+            try:
+                child.sendline('exit') # Exit samloader3 gracefully
+                child.expect(pexpect.EOF, timeout=10) # Wait for it to close
+            except pexpect.ExceptionPexpect:
+                log("Failed to gracefully exit samloader3. It might already be gone.")
+            child.close()
+            if child.isalive():
+                log("samloader3 process did not terminate.")
+        if db_connection:
+            db_connection.close()
+            log("Database connection closed.")
+        log("Script finished.")
+
+if __name__ == '__main__':
+    log("samloader_updater.py script started.")
+    run_samloader_commands()
